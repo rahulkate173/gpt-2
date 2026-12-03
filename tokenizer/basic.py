@@ -10,7 +10,7 @@ But:
 """
 from .base import Tokenizer, get_stats, merge
 
-class BaseTokenizer(Tokenizer):
+class BasicTokenizer(Tokenizer):
     def __init__(self):
         super().__init__()
 
