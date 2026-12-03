@@ -13,6 +13,7 @@ import argparse
 from contextlib import nullcontext
 import math
 import os
+import signal
 import time
 
 from dotenv import load_dotenv
@@ -77,7 +78,16 @@ def parse_args():
     parser.add_argument("--hellaswag-interval", type=int, default=250, help="0 disables HellaSwag eval")
     parser.add_argument("--sample-interval", type=int, default=250, help="0 disables text sampling")
     parser.add_argument("--save-interval", type=int, default=2000, help="Checkpoint save frequency in steps")
-    parser.add_argument("--resume", action="store_true", help="Resume from latest checkpoint in --log-dir")
+    parser.add_argument(
+        "--keep-last-checkpoints",
+        type=int,
+        default=2,
+        help="Keep only N latest model_XXXXX.pt files (plus latest.pt); 0 keeps all",
+    )
+    parser.add_argument("--resume", action="store_true", help="Resume from latest checkpoint in --log-dir or --hf-repo")
+    parser.add_argument("--hf-repo", type=str, default=None, help="HuggingFace Hub repo ID (e.g. username/gpt2-ckpts)")
+    parser.add_argument("--hf-token", type=str, default=None, help="HuggingFace token (defaults to HF_TOKEN env var)")
+    parser.add_argument("--hf-public", action="store_true", help="Make auto-created HF checkpoint repo public (default private)")
     parser.add_argument("--seed", type=int, default=1337)
 
     # Runtime
@@ -136,6 +146,81 @@ def find_latest_checkpoint(log_dir: str) -> str | None:
     return os.path.join(log_dir, ckpts[-1])
 
 
+def prune_old_checkpoints(log_dir: str, keep_last: int):
+    if keep_last <= 0 or not os.path.isdir(log_dir):
+        return
+    ckpts = sorted(
+        f for f in os.listdir(log_dir) if f.startswith("model_") and f.endswith(".pt")
+    )
+    for old_ckpt in ckpts[:-keep_last]:
+        try:
+            os.remove(os.path.join(log_dir, old_ckpt))
+        except OSError:
+            pass
+
+
+def upload_checkpoint_to_hf(
+    log_dir: str,
+    hf_repo: str,
+    hf_token: str | None = None,
+    private: bool = True,
+):
+    """Upload latest.pt and log.txt to a HuggingFace Hub repository."""
+    try:
+        from huggingface_hub import HfApi
+
+        token = hf_token or os.environ.get("HF_TOKEN") or None
+        api = HfApi(token=token)
+        api.create_repo(repo_id=hf_repo, repo_type="model", private=private, exist_ok=True)
+        for fname in ("latest.pt", "log.txt"):
+            fpath = os.path.join(log_dir, fname)
+            if os.path.isfile(fpath):
+                api.upload_file(
+                    path_or_fileobj=fpath,
+                    path_in_repo=fname,
+                    repo_id=hf_repo,
+                    repo_type="model",
+                )
+        print(f"Uploaded checkpoint & log -> https://huggingface.co/{hf_repo}")
+    except Exception as exc:
+        print(f"[HF upload warning] Failed to upload to {hf_repo}: {exc}")
+
+
+def download_checkpoint_from_hf(
+    log_dir: str,
+    hf_repo: str,
+    hf_token: str | None = None,
+) -> str | None:
+    """Download latest.pt (and log.txt if present) from HuggingFace Hub into log_dir."""
+    try:
+        from huggingface_hub import hf_hub_download
+
+        token = hf_token or os.environ.get("HF_TOKEN") or None
+        os.makedirs(log_dir, exist_ok=True)
+        ckpt_path = hf_hub_download(
+            repo_id=hf_repo,
+            filename="latest.pt",
+            repo_type="model",
+            local_dir=log_dir,
+            token=token,
+        )
+        try:
+            hf_hub_download(
+                repo_id=hf_repo,
+                filename="log.txt",
+                repo_type="model",
+                local_dir=log_dir,
+                token=token,
+            )
+        except Exception:
+            pass
+        print(f"Downloaded checkpoint from HF Hub ({hf_repo}) -> {ckpt_path}")
+        return ckpt_path
+    except Exception as exc:
+        print(f"No existing checkpoint downloaded from HF Hub ({hf_repo}): {exc}")
+        return None
+
+
 def save_checkpoint(
     log_dir: str,
     step: int,
@@ -144,6 +229,10 @@ def save_checkpoint(
     train_loader: DataLoaderLite,
     val_loss: float | None,
     scaler: torch.amp.GradScaler | None = None,
+    keep_last: int = 2,
+    hf_repo: str | None = None,
+    hf_token: str | None = None,
+    hf_public: bool = False,
 ):
     checkpoint = {
         "model": raw_model.state_dict(),
@@ -159,7 +248,15 @@ def save_checkpoint(
     latest_path = os.path.join(log_dir, "latest.pt")
     torch.save(checkpoint, step_path)
     torch.save(checkpoint, latest_path)
+    prune_old_checkpoints(log_dir, keep_last)
     print(f"Saved checkpoint -> {step_path}")
+    if hf_repo:
+        upload_checkpoint_to_hf(
+            log_dir=log_dir,
+            hf_repo=hf_repo,
+            hf_token=hf_token,
+            private=not hf_public,
+        )
 
 
 def main():
@@ -298,6 +395,12 @@ def main():
     last_val_loss = None
     if args.resume:
         ckpt_path = find_latest_checkpoint(args.log_dir)
+        if ckpt_path is None and args.hf_repo:
+            if master_process:
+                download_checkpoint_from_hf(args.log_dir, args.hf_repo, args.hf_token)
+            if ddp:
+                dist.barrier()
+            ckpt_path = find_latest_checkpoint(args.log_dir)
         if ckpt_path is not None:
             if master_process:
                 print(f"Resuming from checkpoint: {ckpt_path}")
@@ -316,6 +419,24 @@ def main():
     if master_process and start_step == 0:
         with open(log_file, "w", encoding="utf-8") as f:
             pass
+
+    stop_requested = False
+
+    def _handle_stop_signal(signum, _frame):
+        nonlocal stop_requested
+        if not stop_requested:
+            stop_requested = True
+            if master_process:
+                print(
+                    f"\n[Signal {signum}] Graceful stop requested — finishing current step, "
+                    "saving checkpoint, and uploading (if --hf-repo is set)..."
+                )
+        else:
+            raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _handle_stop_signal)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, _handle_stop_signal)
 
     enc = tiktoken.get_encoding("gpt2")
 
@@ -430,10 +551,18 @@ def main():
             with open(log_file, "a", encoding="utf-8") as f:
                 f.write(f"{step} train {loss_val:.6f}\n")
 
-        # 5. Checkpoint saving (after completing the step)
+        # Check if any rank received SIGINT/SIGTERM so all DDP ranks exit cleanly together
+        should_stop = stop_requested
+        if ddp:
+            stop_tensor = torch.tensor(int(stop_requested), dtype=torch.int, device=device)
+            dist.all_reduce(stop_tensor, op=dist.ReduceOp.MAX)
+            should_stop = bool(stop_tensor.item())
+
+        # 5. Checkpoint saving (after completing the step, or on graceful stop)
         if master_process and (
             (args.save_interval > 0 and step > 0 and step % args.save_interval == 0)
             or last_step
+            or should_stop
         ):
             save_checkpoint(
                 log_dir=args.log_dir,
@@ -443,7 +572,18 @@ def main():
                 train_loader=train_loader,
                 val_loss=last_val_loss,
                 scaler=scaler,
+                keep_last=args.keep_last_checkpoints,
+                hf_repo=args.hf_repo,
+                hf_token=args.hf_token,
+                hf_public=args.hf_public,
             )
+
+        if should_stop:
+            if ddp:
+                dist.barrier()
+            if master_process:
+                print(f"Gracefully stopped after completing step {step}.")
+            break
 
     if ddp:
         destroy_process_group()
