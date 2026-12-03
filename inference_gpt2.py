@@ -67,12 +67,11 @@ def generate_text(
     x = torch.tensor(tokens, dtype=torch.long, device=device).unsqueeze(0).repeat(num_samples, 1)
 
     device_type = "cuda" if device.startswith("cuda") else "cpu"
-    use_bf16 = device_type == "cuda" and torch.cuda.is_bf16_supported()
-    autocast_ctx = (
-        torch.autocast(device_type=device_type, dtype=torch.bfloat16)
-        if use_bf16
-        else nullcontext()
-    )
+    if device_type == "cuda":
+        amp_dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        autocast_ctx = torch.autocast(device_type=device_type, dtype=amp_dtype)
+    else:
+        autocast_ctx = nullcontext()
 
     with torch.no_grad(), autocast_ctx:
         y = model.generate(

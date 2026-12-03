@@ -133,6 +133,7 @@ def evaluate_hellaswag(
     cache_dir: str = DATA_CACHE_DIR,
     max_examples: int | None = None,
     use_autocast: bool = True,
+    amp_dtype: torch.dtype | None = None,
 ):
     """
     Evaluate model on HellaSwag validation set (supports DDP sharding across ranks).
@@ -140,6 +141,8 @@ def evaluate_hellaswag(
     """
     if device_type is None:
         device_type = "cuda" if str(device).startswith("cuda") else "cpu"
+    if amp_dtype is None:
+        amp_dtype = torch.bfloat16 if (device_type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float16
 
     was_training = model.training
     model.eval()
@@ -157,7 +160,7 @@ def evaluate_hellaswag(
         mask = mask.to(device)
 
         if use_autocast and device_type == "cuda":
-            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+            with torch.autocast(device_type=device_type, dtype=amp_dtype):
                 logits, _ = model(tokens)
         else:
             logits, _ = model(tokens)

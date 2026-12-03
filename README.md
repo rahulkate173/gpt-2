@@ -1,15 +1,17 @@
-# GPT-2 (124M) Pretraining & Modal Cloud Training
+# GPT-2 (124M) Pretraining — Local, Kaggle & Modal
 
-Clean, complete implementation of GPT-2 (124M) pretraining on **FineWeb-Edu (10B tokens)** with HellaSwag evaluation, distributed training (`DDP`), checkpoint resuming, local inference, and **Modal** cloud GPU training via terminal.
+Clean, complete implementation of GPT-2 (124M) pretraining on **FineWeb-Edu** with HellaSwag evaluation, distributed training (`DDP`), automatic mixed precision (`bfloat16` on Ampere+/H100, `float16` + `GradScaler` on Kaggle `T4`/`P100`), checkpoint resuming, local inference, **Kaggle Notebook** workflow, and **Modal** cloud GPU training.
 
 ## Project Structure
 
 ```text
 gpt-2/
 ├── model.py                  # GPT, GPTConfig, CausalSelfAttention (FlashAttention SDPA), MLP, Block
-├── train_gpt2.py             # Pretraining script (DDP, bf16 autocast, grad accum, val, HellaSwag, ckpts)
+├── train_gpt2.py             # Pretraining script (DDP, bf16/fp16 autocast, grad accum, val, HellaSwag, ckpts)
 ├── inference_gpt2.py         # Text generation from local checkpoints or HuggingFace GPT-2 weights
 ├── modal_app.py              # Modal cloud runner (dataset prep, multi-GPU training, inference, volumes)
+├── notebooks/
+│   └── kaggle_gpt2_train.ipynb  # Ready-to-run Kaggle Notebook (GPU T4 x2 / P100)
 ├── dataset/
 │   ├── __init__.py
 │   ├── dataloader.py         # DataLoaderLite (supports sharded .npy files & plain .txt files)
@@ -53,7 +55,44 @@ python inference_gpt2.py --hf-model gpt2 --prompt "Hello, I'm a language model,"
 
 ---
 
-## 2. Modal Cloud Training Setup ($100 Credits Guide)
+## 2. Kaggle Notebook Training (Free GPU T4 x2 / P100, No Card Required)
+
+You can import [`notebooks/kaggle_gpt2_train.ipynb`](notebooks/kaggle_gpt2_train.ipynb) directly into Kaggle (via **File → Import Notebook** or GitHub URL), or paste these commands into a Kaggle notebook with **Accelerator: GPU T4 x2** and **Internet: ON**:
+
+```python
+!git clone https://github.com/rahulkate173/gpt-2.git /kaggle/working/gpt-2
+%cd /kaggle/working/gpt-2
+!pip install -q tiktoken datasets
+
+# 1. Prepare a ~1B-token FineWeb-Edu subset (~2 GB disk, fits Kaggle's 20 GB limit)
+!python dataset/fineweb.py --output-dir dataset/edu_fineweb_kaggle --max-shards 10 --streaming --num-proc 2
+
+# 2. Train across both T4 GPUs (automatically selects float16 + GradScaler)
+import torch
+NGPU = max(1, torch.cuda.device_count())
+!torchrun --standalone --nproc_per_node={NGPU} train_gpt2.py \
+  --dataset fineweb \
+  --data-dir dataset/edu_fineweb_kaggle \
+  --log-dir log \
+  --batch-size 8 \
+  --seq-len 1024 \
+  --total-batch-size 524288 \
+  --max-steps 2000 \
+  --warmup-steps 200 \
+  --val-interval 100 \
+  --hellaswag-interval 250 \
+  --sample-interval 250 \
+  --save-interval 200 \
+  --dtype auto \
+  --resume
+
+# 3. Generate text from the saved checkpoint
+!python inference_gpt2.py --checkpoint log/latest.pt --prompt "In a shocking finding, scientists discovered"
+```
+
+---
+
+## 3. Modal Cloud Training Setup ($100 Credits Guide)
 
 ### Step 1: Install & Authenticate Modal
 

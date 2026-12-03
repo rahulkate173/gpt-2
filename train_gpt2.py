@@ -82,6 +82,13 @@ def parse_args():
 
     # Runtime
     parser.add_argument(
+        "--dtype",
+        type=str,
+        default="auto",
+        choices=["auto", "float32", "float16", "bfloat16"],
+        help="Precision ('auto' selects bfloat16 on Ampere+/H100, float16 on T4/P100, float32 on CPU)",
+    )
+    parser.add_argument(
         "--compile",
         dest="use_compile",
         action="store_true",
@@ -136,6 +143,7 @@ def save_checkpoint(
     optimizer: torch.optim.Optimizer,
     train_loader: DataLoaderLite,
     val_loss: float | None,
+    scaler: torch.amp.GradScaler | None = None,
 ):
     checkpoint = {
         "model": raw_model.state_dict(),
@@ -145,6 +153,8 @@ def save_checkpoint(
         "val_loss": val_loss,
         "train_loader": train_loader.state_dict(),
     }
+    if scaler is not None and scaler.is_enabled():
+        checkpoint["scaler"] = scaler.state_dict()
     step_path = os.path.join(log_dir, f"model_{step:05d}.pt")
     latest_path = os.path.join(log_dir, "latest.pt")
     torch.save(checkpoint, step_path)
@@ -188,7 +198,22 @@ def main():
         print(f"Using device: {device}")
 
     device_type = "cuda" if device.startswith("cuda") else "cpu"
-    use_bf16 = device_type == "cuda" and torch.cuda.is_bf16_supported()
+    if args.dtype == "auto":
+        if device_type == "cuda":
+            ptdtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        else:
+            ptdtype = torch.float32
+    else:
+        ptdtype = {
+            "float32": torch.float32,
+            "float16": torch.float16,
+            "bfloat16": torch.bfloat16,
+        }[args.dtype]
+
+    use_amp = device_type == "cuda" and ptdtype != torch.float32
+    scaler = torch.amp.GradScaler("cuda", enabled=(device_type == "cuda" and ptdtype == torch.float16))
+    if master_process:
+        print(f"Precision: {ptdtype} (amp={use_amp}, grad_scaler={scaler.is_enabled()})")
 
     torch.manual_seed(args.seed)
     if device_type == "cuda":
@@ -241,10 +266,14 @@ def main():
     if master_process:
         print(f"Model parameters: {model.get_num_params(non_embedding=True):,} (non-embedding)")
 
-    # torch.compile works best on Linux CUDA; disable by default on Windows/CPU
+    # torch.compile works best on Linux Ampere+ GPUs; disable by default on Windows/CPU/older GPUs (T4/P100)
     use_compile = args.use_compile
     if use_compile is None:
-        use_compile = device_type == "cuda" and os.name != "nt"
+        if device_type == "cuda" and os.name != "nt":
+            major, _ = torch.cuda.get_device_capability()
+            use_compile = major >= 8
+        else:
+            use_compile = False
 
     if use_compile:
         if master_process:
@@ -279,6 +308,8 @@ def main():
             last_val_loss = ckpt.get("val_loss")
             if "train_loader" in ckpt:
                 train_loader.load_state_dict(ckpt["train_loader"])
+            if "scaler" in ckpt and scaler.is_enabled():
+                scaler.load_state_dict(ckpt["scaler"])
         elif master_process:
             print(f"--resume set, but no checkpoint found in {args.log_dir}; starting fresh.")
 
@@ -302,8 +333,8 @@ def main():
                     x, y = val_loader.next_batch()
                     x, y = x.to(device), y.to(device)
                     autocast_ctx = (
-                        torch.autocast(device_type=device_type, dtype=torch.bfloat16)
-                        if use_bf16
+                        torch.autocast(device_type=device_type, dtype=ptdtype)
+                        if use_amp
                         else nullcontext()
                     )
                     with autocast_ctx:
@@ -326,7 +357,8 @@ def main():
                 ddp_rank=ddp_rank,
                 ddp_world_size=ddp_world_size,
                 cache_dir=args.hellaswag_cache,
-                use_autocast=use_bf16,
+                use_autocast=use_amp,
+                amp_dtype=ptdtype,
             )
             if master_process:
                 print(f"HellaSwag accuracy: {num_correct}/{num_total}={acc_norm:.4f}")
@@ -361,8 +393,8 @@ def main():
                 else nullcontext()
             )
             autocast_ctx = (
-                torch.autocast(device_type=device_type, dtype=torch.bfloat16)
-                if use_bf16
+                torch.autocast(device_type=device_type, dtype=ptdtype)
+                if use_amp
                 else nullcontext()
             )
             with sync_ctx:
@@ -370,16 +402,18 @@ def main():
                     _, loss = model(x, y)
                 loss = loss / grad_accum_steps
                 loss_accum += loss.detach()
-                loss.backward()
+                scaler.scale(loss).backward()
 
         if ddp:
             dist.all_reduce(loss_accum, op=dist.ReduceOp.AVG)
 
+        scaler.unscale_(optimizer)
         norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         lr = get_lr(step, args.warmup_steps, args.max_steps, args.max_lr, args.min_lr)
         for param_group in optimizer.param_groups:
             param_group["lr"] = lr
-        optimizer.step()
+        scaler.step(optimizer)
+        scaler.update()
 
         if device_type == "cuda":
             torch.cuda.synchronize()
@@ -408,6 +442,7 @@ def main():
                 optimizer=optimizer,
                 train_loader=train_loader,
                 val_loss=last_val_loss,
+                scaler=scaler,
             )
 
     if ddp:
